@@ -51,6 +51,7 @@ pub struct CommonArgs {
     pub dump_packet_path: Option<String>,
     pub no_grease: bool,
     pub cc_algorithm: String,
+    pub scheduler: String,
     pub disable_hystart: bool,
     pub dgrams_enabled: bool,
     pub dgram_count: u64,
@@ -155,7 +156,7 @@ impl Args for CommonArgs {
         let no_grease = args.get_bool("--no-grease");
 
         let cc_algorithm = args.get_str("--cc-algorithm");
-
+        let scheduler = args.get_str("--scheduler");
         let disable_hystart = args.get_bool("--disable-hystart");
 
         let max_active_cids = args.get_str("--max-active-cids");
@@ -224,6 +225,7 @@ impl Args for CommonArgs {
             dump_packet_path,
             no_grease,
             cc_algorithm: cc_algorithm.to_string(),
+            scheduler: scheduler.to_string(),
             disable_hystart,
             dgrams_enabled,
             dgram_count,
@@ -254,6 +256,7 @@ impl Default for CommonArgs {
             dump_packet_path: None,
             no_grease: false,
             cc_algorithm: "cubic".to_string(),
+            scheduler: "minrtt".to_string(),
             disable_hystart: false,
             dgrams_enabled: false,
             dgram_count: 0,
@@ -298,6 +301,7 @@ Options:
   --trust-origin-ca-pem <file>  Path to the pem file of the origin's CA, if not publicly trusted.
   --no-grease              Don't send GREASE.
   --cc-algorithm NAME      Specify which congestion control algorithm to use [default: cubic].
+  --scheduler NAME         Specify which stream scheduler to use [default: minrtt].
   --disable-hystart        Disable HyStart++.
   --max-active-cids NUM    The maximum number of active Connection IDs we can support [default: 2].
   --enable-active-migration   Enable active connection migration.
@@ -569,6 +573,7 @@ Options:
   --dgram-count COUNT         Number of DATAGRAMs to send [default: 0].
   --dgram-data DATA           Data to send for certain types of DATAGRAM application protocol [default: brrr].
   --cc-algorithm NAME         Specify which congestion control algorithm to use [default: cubic].
+  --scheduler NAME         Specify which stream scheduler to use [default: minrtt].
   --disable-hystart           Disable HyStart++.
   --max-active-cids NUM       The maximum number of active Connection IDs we can support [default: 2].
   --enable-active-migration   Enable active connection migration.

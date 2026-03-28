@@ -1,0 +1,5 @@
+Using scheduler: Srpt
+
+thread 'main' (59160) panicked at apps/src/bin/quiche-server.rs:139:65:
+called `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: "Address already in use" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

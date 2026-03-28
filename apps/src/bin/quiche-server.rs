@@ -52,7 +52,70 @@ use quiche_apps::sendto::*;
 const MAX_BUF_SIZE: usize = 65507;
 
 const MAX_DATAGRAM_SIZE: usize = 1350;
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Scheduler {
+    MinRtt,
+    Fifo,
+    Edf,
+    Srpt,
+}
 
+fn parse_scheduler(s: &str) -> Scheduler {
+    match s {
+        "fifo" => Scheduler::Fifo,
+        "edf" => Scheduler::Edf,
+        "srpt" => Scheduler::Srpt,
+        _ => Scheduler::MinRtt,
+    }
+}
+fn extract_deadline_from_path(path: &str) -> Option<u64> {
+    let query = path.split('?').nth(1)?;
+    for pair in query.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        let key = parts.next()?;
+        let value = parts.next()?;
+        if key == "d" {
+            if let Ok(deadline) = value.parse::<u64>() {
+                return Some(deadline);
+            }
+        }
+    }
+    None
+}
+fn log_throughput(
+    trace_id: &str, from_addr: std::net::SocketAddr,
+    to_addr: std::net::SocketAddr, bytes: usize,
+) {
+    let time_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    let line = format!(
+        "{},{},{},{},{}\n",
+        trace_id, time_ms, from_addr, to_addr, bytes
+    );
+
+    let path = "results/throughput_traces.csv";
+
+    let file_exists = std::path::Path::new(path).exists();
+
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+
+        if !file_exists {
+            let _ = file.write_all(
+                b"trace_id,time_ms,from_addr,to_addr,bytes_sent\n",
+            );
+        }
+
+        let _ = file.write_all(line.as_bytes());
+    }
+}
 fn main() {
     let mut buf = [0; MAX_BUF_SIZE];
     let mut out = [0; MAX_BUF_SIZE];
@@ -64,7 +127,9 @@ fn main() {
     let docopt = docopt::Docopt::new(SERVER_USAGE).unwrap();
     let conn_args = CommonArgs::with_docopt(&docopt);
     let args = ServerArgs::with_docopt(&docopt);
-
+    let scheduler = parse_scheduler(&conn_args.scheduler);
+    println!("Using scheduler: {:?}", scheduler);
+    let req_start = std::time::Instant::now();
     // Setup the event loop.
     let mut poll = mio::Poll::new().unwrap();
     let mut events = mio::Events::with_capacity(1024);
@@ -499,9 +564,43 @@ fn main() {
                 let partial_responses = &mut client.partial_responses;
 
                 // Handle writable streams.
-                for stream_id in conn.writable() {
-                    http_conn.handle_writable(conn, partial_responses, stream_id);
-                }
+match scheduler {
+    Scheduler::MinRtt | Scheduler::Fifo => {
+        for stream_id in conn.writable() {
+            http_conn.handle_writable(conn, partial_responses, stream_id);
+        }
+    },
+
+    Scheduler::Edf => {
+        let mut writable_streams: Vec<u64> = conn.writable().collect();
+
+        writable_streams.sort_by_key(|stream_id| {
+            partial_responses
+    .get(stream_id)
+    .and_then(|r| r.deadline_ms)
+    .unwrap_or(u64::MAX)
+        });
+
+        for stream_id in writable_streams {
+            http_conn.handle_writable(conn, partial_responses, stream_id);
+        }
+    },
+
+    Scheduler::Srpt => {
+        let mut writable_streams: Vec<u64> = conn.writable().collect();
+
+        writable_streams.sort_by_key(|stream_id| {
+            partial_responses
+    .get(stream_id)
+    .map(|r| r.body.len().saturating_sub(r.written))
+    .unwrap_or(usize::MAX)
+        });
+
+        for stream_id in writable_streams {
+            http_conn.handle_writable(conn, partial_responses, stream_id);
+        }
+    },
+}
 
                 if http_conn
                     .handle_requests(
@@ -511,6 +610,9 @@ fn main() {
                         &args.root,
                         &args.index,
                         &mut buf,
+                        &req_start,
+                        &conn_args.scheduler,
+                        &conn_args.cc_algorithm,
                     )
                     .is_err()
                 {
@@ -627,6 +729,15 @@ fn main() {
 
             trace!("{} written {} bytes", client.conn.trace_id(), total_write);
 
+let send_info = dst_info.unwrap();
+
+log_throughput(
+    &client.conn.trace_id(),
+    send_info.from,
+    send_info.to,
+    total_write,
+);
+
             if continue_write {
                 trace!(
                     "{} pause writing and consider another path",
@@ -653,6 +764,10 @@ fn main() {
                     c.conn.stats(),
                     c.conn.path_stats().collect::<Vec<quiche::PathStats>>()
                 );
+                println!(
+    "[MPQUIC] path_stats = {:?}",
+    c.conn.path_stats().collect::<Vec<quiche::PathStats>>()
+);
 
                 for id in c.conn.source_ids() {
                     let id_owned = id.clone().into_owned();
@@ -750,6 +865,10 @@ fn handle_path_events(client: &mut Client) {
                     pid
                 );
                 if client.conn.is_multipath_enabled() {
+                    println!(
+    "[MPQUIC] multipath enabled: trace_id={}",
+    client.conn.trace_id()
+);
                     client
                         .conn
                         .set_active(local_addr, peer_addr, true)

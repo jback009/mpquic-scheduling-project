@@ -1,0 +1,10 @@
+scheduler,cc_algorithm,stream_id,resource_name,object_class,total_size,arrival_time_ms,finish_time_ms,completion_time_ms,deadline_ms,deadline_miss
+edf,bbr,0,small.bin,small,262144,1774580982897,1774580983176,279,5,true
+edf,bbr,4,small.bin,small,262144,1774580982897,1774580983176,279,10,true
+edf,bbr,8,small.bin,small,262144,1774580982897,1774580983178,281,20,true
+edf,bbr,12,medium.bin,medium,10485760,1774580982910,1774580983252,342,120,true
+edf,bbr,16,medium.bin,medium,10485760,1774580982924,1774580983315,391,180,true
+edf,bbr,20,medium.bin,medium,10485760,1774580982937,1774580983382,445,300,true
+edf,bbr,24,large.bin,large,104857600,1774580983026,1774580983926,900,900,false
+edf,bbr,28,large.bin,large,104857600,1774580983100,1774580984490,1390,1500,false
+edf,bbr,32,large.bin,large,104857600,1774580983173,1774580985209,2036,2500,false

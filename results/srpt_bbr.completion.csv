@@ -1,0 +1,4 @@
+scheduler,cc_algorithm,stream_id,resource_name,object_class,total_size,arrival_time_ms,finish_time_ms,completion_time_ms,deadline_ms,deadline_miss
+edf,bbr,4,small.bin,small,50000,1774565914220,1774565914221,1,200,false
+edf,bbr,8,medium.bin,medium,1000000,1774565914221,1774565914250,29,2000,false
+edf,bbr,0,large.bin,large,10000000,1774565914220,1774565914329,109,15000,false

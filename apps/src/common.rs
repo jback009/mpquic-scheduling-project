@@ -76,6 +76,12 @@ pub struct PartialResponse {
     pub body: Vec<u8>,
 
     pub written: usize,
+    pub deadline_ms: Option<u64>,
+    pub arrival_time_ms: u128,
+    pub resource_name: String,
+pub object_class: String,
+pub scheduler_name: String,
+pub cc_algorithm_name: String,
 }
 
 pub type ClientId = u64;
@@ -251,7 +257,167 @@ pub fn hdrs_to_strings(hdrs: &[quiche::h3::Header]) -> Vec<(String, String)> {
         })
         .collect()
 }
+fn extract_deadline_from_headers(
+    headers: &[quiche::h3::Header],
+) -> Option<u64> {
+    for hdr in headers {
+        if hdr.name() == b":path" {
+            if let Ok(uri) = std::str::from_utf8(hdr.value()) {
+                return extract_deadline_from_uri(uri);
+            }
+        }
+    }
 
+    None
+}
+fn extract_deadline_from_uri(uri: &str) -> Option<u64> {
+    let query = uri.split('?').nth(1)?;
+    for pair in query.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        let key = parts.next()?;
+        let value = parts.next()?;
+        if key == "d" {
+            if let Ok(deadline) = value.parse::<u64>() {
+                return Some(deadline);
+            }
+        }
+    }
+    None
+}
+fn extract_path_from_headers(headers: &[quiche::h3::Header]) -> Option<String> {
+    for hdr in headers {
+        if hdr.name() == b":path" {
+            return Some(String::from_utf8_lossy(hdr.value()).into_owned());
+        }
+    }
+
+    None
+}
+
+fn resource_name_from_uri(uri: &str) -> String {
+    let path_only = uri.split('?').next().unwrap_or(uri);
+
+    let last = path_only
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("index");
+
+    last.to_string()
+}
+
+fn object_class_from_resource_name(name: &str) -> String {
+    if name.contains("small") {
+        "small".to_string()
+    } else if name.contains("medium") {
+        "medium".to_string()
+    } else if name.contains("large") {
+        "large".to_string()
+    } else if name == "index" || name == "index.html" {
+        "index".to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+fn csv_escape(field: &str) -> String {
+    if field.contains(',') || field.contains('"') || field.contains('\n') {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+fn log_completion_csv(stream_id: u64, resp: &PartialResponse) {
+    let finish_time_ms = now_ms();
+    let completion_time_ms = finish_time_ms.saturating_sub(resp.arrival_time_ms);
+
+    let deadline_ms_str = resp
+        .deadline_ms
+        .map(|d| d.to_string())
+        .unwrap_or_else(String::new);
+
+    let deadline_miss = resp
+        .deadline_ms
+        .map(|d| completion_time_ms > d as u128)
+        .unwrap_or(false);
+
+    let line = format!(
+    "{},{},{},{},{},{},{},{},{},{},{}\n",
+    csv_escape(&resp.scheduler_name),
+    csv_escape(&resp.cc_algorithm_name),
+    stream_id,
+    csv_escape(&resp.resource_name),
+    csv_escape(&resp.object_class),
+    resp.body.len(),
+    resp.arrival_time_ms,
+    finish_time_ms,
+    completion_time_ms,
+    deadline_ms_str,
+    deadline_miss,
+);
+
+    let path = "results/stream_completion_log.csv";
+
+    let file_exists = std::path::Path::new(path).exists();
+
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+
+        if !file_exists {
+            let _ = file.write_all(
+                b"scheduler,cc_algorithm,stream_id,resource_name,object_class,total_size,arrival_time_ms,finish_time_ms,completion_time_ms,deadline_ms,deadline_miss\n",
+            );
+        }
+
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+fn log_stream_throughput(
+    trace_id: &str,
+    stream_id: u64,
+    bytes: usize,
+    total_written: usize,
+) {
+    let time_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    let line = format!(
+        "{},{},{},{},{}\n",
+        trace_id, time_ms, stream_id, bytes, total_written
+    );
+
+    let path = "results/stream_throughput_traces.csv";
+
+    let file_exists = std::path::Path::new(path).exists();
+
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+
+        if !file_exists {
+            let _ = file.write_all(
+                b"trace_id,time_ms,stream_id,bytes_sent,total_written\n",
+            );
+        }
+
+        let _ = file.write_all(line.as_bytes());
+    }
+}
 /// Generate a new pair of Source Connection ID and reset token.
 pub fn generate_cid_and_reset_token<T: SecureRandom>(
     rng: &T,
@@ -350,6 +516,9 @@ pub trait HttpConn {
         partial_requests: &mut HashMap<u64, PartialRequest>,
         partial_responses: &mut HashMap<u64, PartialResponse>, root: &str,
         index: &str, buf: &mut [u8],
+        req_start: &std::time::Instant,
+        scheduler_name: &str,
+        cc_algorithm_name: &str,
     ) -> quiche::h3::Result<()>;
 
     fn handle_writable(
@@ -567,6 +736,9 @@ impl HttpConn for Http09Conn {
         partial_requests: &mut HashMap<u64, PartialRequest>,
         partial_responses: &mut HashMap<u64, PartialResponse>, root: &str,
         index: &str, buf: &mut [u8],
+        req_start: &std::time::Instant,
+        scheduler_name: &str,
+        cc_algorithm_name: &str,
     ) -> quiche::h3::Result<()> {
         // Process all readable streams.
         for s in conn.readable() {
@@ -656,11 +828,25 @@ impl HttpConn for Http09Conn {
 
                     if written < body.len() {
                         let response = PartialResponse {
-                            headers: None,
-                            priority: None,
-                            body,
-                            written,
-                        };
+    headers: None,
+    priority: None,
+    body,
+    written,
+    deadline_ms: path.to_str().and_then(extract_deadline_from_uri),
+    arrival_time_ms: now_ms(),
+    resource_name: path
+    .file_name()
+    .and_then(|n| n.to_str())
+    .unwrap_or("unknown")
+    .to_string(),
+object_class: object_class_from_resource_name(
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown"),
+),
+    scheduler_name: scheduler_name.to_string(),
+cc_algorithm_name: cc_algorithm_name.to_string(),
+};
 
                         partial_responses.insert(s, response);
                     }
@@ -698,10 +884,19 @@ impl HttpConn for Http09Conn {
         };
 
         resp.written += written;
+        if written > 0 {
+    log_stream_throughput(
+        conn.trace_id(),
+        stream_id,
+        written,
+        resp.written,
+    );
+}
 
         if resp.written == resp.body.len() {
-            partial_responses.remove(&stream_id);
-        }
+    log_completion_csv(stream_id, resp);
+    partial_responses.remove(&stream_id);
+}
     }
 }
 
@@ -1391,6 +1586,9 @@ impl HttpConn for Http3Conn {
         _partial_requests: &mut HashMap<u64, PartialRequest>,
         partial_responses: &mut HashMap<u64, PartialResponse>, root: &str,
         index: &str, buf: &mut [u8],
+        req_start: &std::time::Instant,
+        scheduler_name: &str,
+        cc_algorithm_name: &str,
     ) -> quiche::h3::Result<()> {
         // Process HTTP stream-related events.
         loop {
@@ -1473,12 +1671,23 @@ impl HttpConn for Http3Conn {
                         Ok(v) => v,
 
                         Err(quiche::h3::Error::StreamBlocked) => {
+                            let resource_name = extract_path_from_headers(&list)
+    .map(|p| resource_name_from_uri(&p))
+    .unwrap_or_else(|| "unknown".to_string());
+
+let object_class = object_class_from_resource_name(&resource_name);
                             let response = PartialResponse {
-                                headers: Some(headers),
-                                priority: Some(priority),
-                                body,
-                                written: 0,
-                            };
+    headers: Some(headers),
+    priority: Some(priority),
+    body,
+    written: 0,
+    deadline_ms: extract_deadline_from_headers(&list),
+    arrival_time_ms: now_ms(),
+    resource_name,
+    object_class,
+    scheduler_name: scheduler_name.to_string(),
+cc_algorithm_name: cc_algorithm_name.to_string(),
+};
 
                             partial_responses.insert(stream_id, response);
                             continue;
@@ -1494,13 +1703,23 @@ impl HttpConn for Http3Conn {
                             break;
                         },
                     }
+                    let resource_name = extract_path_from_headers(&list)
+    .map(|p| resource_name_from_uri(&p))
+    .unwrap_or_else(|| "unknown".to_string());
 
+let object_class = object_class_from_resource_name(&resource_name);
                     let response = PartialResponse {
-                        headers: None,
-                        priority: None,
-                        body,
-                        written: 0,
-                    };
+    headers: None,
+    priority: None,
+    body,
+    written: 0,
+    deadline_ms: extract_deadline_from_headers(&list),
+    arrival_time_ms: now_ms(),
+    resource_name,
+    object_class,
+    scheduler_name: scheduler_name.to_string(),
+cc_algorithm_name: cc_algorithm_name.to_string(),
+};
 
                     partial_responses.insert(stream_id, response);
                 },
@@ -1634,9 +1853,18 @@ impl HttpConn for Http3Conn {
         };
 
         resp.written += written;
+        if written > 0 {
+    log_stream_throughput(
+        conn.trace_id(),
+        stream_id,
+        written,
+        resp.written,
+    );
+}
 
         if resp.written == resp.body.len() {
-            partial_responses.remove(&stream_id);
-        }
+    log_completion_csv(stream_id, resp);
+    partial_responses.remove(&stream_id);
+}
     }
 }
